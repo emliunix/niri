@@ -216,6 +216,11 @@ pub struct SavedKeyboardState {
     pub num_lock: Option<bool>,
 }
 
+/// Floor on frame callback pacing for virtual outputs, which bypass the primary-scanout
+/// visibility filter and therefore also bypass the normal-path fallback timer. Mirrors the
+/// historic FRAME_CALLBACK_THROTTLE: callbacks at least once a second, worst case ~1.995 s.
+const VIRTUAL_OUTPUT_FRAME_CALLBACK_THROTTLE: Option<Duration> = Some(Duration::from_millis(995));
+
 pub struct Niri {
     pub config: Rc<RefCell<Config>>,
 
@@ -796,7 +801,7 @@ impl State {
             || env::var_os("DISPLAY").is_some();
 
         let mut backend = if headless {
-            let headless = Headless::new();
+            let headless = Headless::new(event_loop.clone());
             Backend::Headless(headless)
         } else if has_display {
             let winit = Winit::new(config.clone(), event_loop.clone())?;
@@ -826,6 +831,10 @@ impl State {
             spawner,
         };
 
+        // Create any declaratively-configured virtual outputs early, so that options like
+        // `focus-at-startup` can target them.
+        state.create_virtual_outputs_from_config();
+
         // Load the xkb_file config option if set by the user.
         state.load_xkb_file();
         // Initialize some IPC server state.
@@ -834,6 +843,61 @@ impl State {
         state.focus_default_monitor();
 
         Ok(state)
+    }
+
+    fn create_virtual_outputs_from_config(&mut self) {
+        let names = {
+            let config = self.niri.config.borrow();
+            config
+                .outputs
+                .0
+                .iter()
+                .filter(|o| o.create_virtual)
+                .map(|o| o.name.clone())
+                .collect::<Vec<_>>()
+        };
+
+        if names.is_empty() {
+            return;
+        }
+
+        if matches!(&self.backend, Backend::Winit(_)) {
+            warn!("config requests virtual outputs, but the Winit backend does not support them");
+            return;
+        }
+
+        for name in names {
+            // Skip if an output with this name already exists.
+            //
+            // We check both the compositor output list (connected outputs) and the IPC output
+            // state, because virtual outputs can exist while being currently disconnected (`off`).
+            let exists = self.niri.global_space.outputs().any(|o| o.name() == name)
+                || self
+                    .backend
+                    .ipc_outputs()
+                    .lock()
+                    .unwrap()
+                    .values()
+                    .any(|o| o.name == name);
+            if exists {
+                continue;
+            }
+
+            match self.backend.create_virtual_output(
+                &mut self.niri,
+                1920,
+                1080,
+                60,
+                Some(name.clone()),
+            ) {
+                Ok(created) => {
+                    info!("created virtual output from config: {created}");
+                }
+                Err(err) => {
+                    warn!("error creating virtual output '{name}' from config: {err}");
+                }
+            }
+        }
     }
 
     pub fn refresh_and_flush_clients(&mut self) {
@@ -2028,6 +2092,8 @@ impl State {
     }
 
     pub fn reload_output_config(&mut self) {
+        self.create_virtual_outputs_from_config();
+
         let mut resized_outputs = vec![];
         let mut recolored_outputs = vec![];
 
@@ -4148,6 +4214,7 @@ impl Niri {
         let map_to_output = config.input.touch.map_to_output.as_ref();
         map_to_output
             .and_then(|name| self.output_by_name_match(name))
+            .or_else(|| self.layout.active_output())
             .or_else(|| self.global_space.outputs().next())
     }
 
@@ -5355,7 +5422,12 @@ impl Niri {
         //
         // However, this should probably be restricted to sending frame callbacks to more surfaces,
         // to err on the safe side.
-        self.send_frame_callbacks(output, monitors_active);
+        let is_virtual = crate::backend::VirtualOutputMarker::is_virtual(output);
+        if is_virtual {
+            self.send_frame_callbacks_for_virtual_output(output);
+        } else {
+            self.send_frame_callbacks(output, monitors_active);
+        }
         backend.with_primary_renderer(|renderer| {
             #[cfg(feature = "xdp-gnome-screencast")]
             {
@@ -5376,7 +5448,7 @@ impl Niri {
         });
     }
 
-    fn queue_estimated_vblank_timer(&mut self, output: Output, target_presentation_time: Duration) {
+    pub(super) fn queue_estimated_vblank_timer(&mut self, output: Output, target_presentation_time: Duration) {
         let output_state = self.output_state.get_mut(&output).unwrap();
         match mem::take(&mut output_state.redraw_state) {
             RedrawState::Idle => unreachable!(),
@@ -5454,8 +5526,14 @@ impl Niri {
         if output_state.unfinished_animations_remain {
             self.queue_redraw(&output);
         } else {
-            let monitors_active = self.monitors_active && backend.is_active();
-            self.send_frame_callbacks(&output, monitors_active);
+            let is_virtual = crate::backend::VirtualOutputMarker::is_virtual(&output);
+            if is_virtual {
+                // Virtual outputs have no monitor that could be inactive; always send.
+                self.send_frame_callbacks_for_virtual_output(&output);
+            } else {
+                let monitors_active = self.monitors_active && backend.is_active();
+                self.send_frame_callbacks(&output, monitors_active);
+            }
         }
     }
 
@@ -5917,6 +5995,52 @@ impl Niri {
 
         if let CursorImageStatus::Surface(surface) = self.cursor_manager.cursor_image() {
             send_frames_surface_tree(surface, output, frame_callback_time, None, should_send);
+        }
+    }
+
+    /// Send frame callbacks for a virtual output.
+    ///
+    /// Virtual outputs (e.g. HEADLESS-*) don't go through the normal scanout/render pipeline that
+    /// updates `surface_primary_scanout_output`, so the regular `send_frame_callbacks` visibility
+    /// filtering would often suppress callbacks entirely.
+    ///
+    /// This function therefore sends callbacks to surfaces associated with `output`
+    /// unconditionally (still subject to the per-surface throttling done inside `send_frame`).
+    ///
+    /// Note: this deliberately does not send callbacks for global/pointer-related surfaces (cursor
+    /// image, drag-and-drop icon) because those rely on the normal primary-output based
+    /// deduplication.
+    pub fn send_frame_callbacks_for_virtual_output(&mut self, output: &Output) {
+        let _span = tracy_client::span!("Niri::send_frame_callbacks_for_virtual_output");
+
+        let frame_callback_time = get_monotonic_time();
+
+        for mapped in self.layout.windows_for_output_mut(output) {
+            mapped.send_frame(
+                output,
+                frame_callback_time,
+                VIRTUAL_OUTPUT_FRAME_CALLBACK_THROTTLE,
+                |_, _| Some(output.clone()),
+            );
+        }
+
+        for surface in layer_map_for_output(output).layers() {
+            surface.send_frame(
+                output,
+                frame_callback_time,
+                VIRTUAL_OUTPUT_FRAME_CALLBACK_THROTTLE,
+                |_, _| Some(output.clone()),
+            );
+        }
+
+        if let Some(surface) = &self.output_state[output].lock_surface {
+            send_frames_surface_tree(
+                surface.wl_surface(),
+                output,
+                frame_callback_time,
+                VIRTUAL_OUTPUT_FRAME_CALLBACK_THROTTLE,
+                |_, _| Some(output.clone()),
+            );
         }
     }
 
