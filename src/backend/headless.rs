@@ -441,6 +441,13 @@ impl Headless {
                 output_state.frame_callback_sequence =
                     output_state.frame_callback_sequence.wrapping_add(1);
 
+                // Advance the frame clock at each estimated vblank, exactly as a real vblank
+                // interrupt would on a physical output. Without this, `last_presentation_time`
+                // stays at the first render's (future) estimate forever, and
+                // `next_presentation_time()` keeps reporting a 2+ early VBlank on every frame.
+                let presentation_time = get_monotonic_time();
+                output_state.frame_clock.presented(presentation_time);
+
                 match mem::replace(&mut output_state.redraw_state, RedrawState::Idle) {
                     RedrawState::WaitingForEstimatedVBlank(_) => (),
                     RedrawState::WaitingForEstimatedVBlankAndQueued(_) => {
