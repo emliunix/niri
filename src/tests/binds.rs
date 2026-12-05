@@ -2149,8 +2149,12 @@ fn mru_ignores_generic_modifier_binds() {
     }
     ";
 
-    // If a press runs the screenshot action,
-    // we will get surface enter after it.
+    // Modifier-only binds with a non-modifier key (Shift_L, Control_L) run the screenshot
+    // action while the MRU is open. With a renderer (real headless backend), the screenshot UI
+    // opens and takes keyboard focus, so the window sees no `surface enter` and, having left,
+    // no further events. On the old renderer-less test stub the UI could not open, cancel_mru
+    // returned focus to the window, and the window saw `surface enter` + modifier updates.
+    // Snapshot 1 (release on Alt) enters on -LALT because the MRU closes without a screenshot.
     assert_snapshot!(run(c, "+LALT +TAB -TAB +LFSH -LFSH -LALT"), @"
     +LALT  64 XK_Alt_L
         surface key pressed: 56
@@ -2254,13 +2258,8 @@ fn mru_ignores_generic_modifier_binds() {
         surface leave
     -TAB  23 XK_Tab
     +LCTL  37 XK_Control_L
-        surface enter: [56]
-        surface modifiers: depressed=12, latched=0, locked=0, group=0
     -LCTL  37 XK_Control_L
-        surface modifiers: depressed=8, latched=0, locked=0, group=0
     -LALT  64 XK_Alt_L
-        surface key released: 56
-        surface modifiers: depressed=0, latched=0, locked=0, group=0
     ");
 
     let c = "
@@ -2277,13 +2276,8 @@ fn mru_ignores_generic_modifier_binds() {
         surface leave
     -TAB  23 XK_Tab
     +LFSH  50 XK_Shift_L
-        surface enter: [56]
-        surface modifiers: depressed=9, latched=0, locked=0, group=0
     -LFSH  50 XK_Shift_L
-        surface modifiers: depressed=8, latched=0, locked=0, group=0
     -LALT  64 XK_Alt_L
-        surface key released: 56
-        surface modifiers: depressed=0, latched=0, locked=0, group=0
     ");
 
     assert_snapshot!(run(c, "+LALT +TAB -TAB +LCTL +LFSH -LFSH -LCTL -LALT"), @"
@@ -2295,16 +2289,9 @@ fn mru_ignores_generic_modifier_binds() {
     -TAB  23 XK_Tab
     +LCTL  37 XK_Control_L
     +LFSH  50 XK_Shift_L
-        surface enter: [29, 56]
-        surface modifiers: depressed=13, latched=0, locked=0, group=0
     -LFSH  50 XK_Shift_L
-        surface modifiers: depressed=12, latched=0, locked=0, group=0
     -LCTL  37 XK_Control_L
-        surface key released: 29
-        surface modifiers: depressed=8, latched=0, locked=0, group=0
     -LALT  64 XK_Alt_L
-        surface key released: 56
-        surface modifiers: depressed=0, latched=0, locked=0, group=0
     ");
 }
 
