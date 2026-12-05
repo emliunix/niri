@@ -400,7 +400,7 @@ impl Headless {
         &mut self,
         niri: &mut Niri,
         output: &Output,
-        target_presentation_time: Duration,
+        _target_presentation_time: Duration,
     ) -> RenderResult {
         let now = get_monotonic_time();
 
@@ -424,7 +424,13 @@ impl Headless {
             }
         }
 
-        output_state.frame_clock.presented(target_presentation_time);
+        // Present the real time, not `_target_presentation_time`.
+        // A capture client queues the next redraw before the timer below fires, which
+        // drops that timer; storing the estimate then walks `last_presentation_time`
+        // ahead of the clock and `next_presentation_time()` logs a 2+ early VBlank
+        // every frame. This render is the only presentation point (as a physical
+        // vblank is in `tty.rs`); the timer only paces redraws and frame callbacks.
+        output_state.frame_clock.presented(now);
         output_state.frame_callback_sequence = output_state.frame_callback_sequence.wrapping_add(1);
 
         let refresh_interval = output_state
@@ -440,13 +446,6 @@ impl Headless {
                 let output_state = data.niri.output_state.get_mut(&output_clone).unwrap();
                 output_state.frame_callback_sequence =
                     output_state.frame_callback_sequence.wrapping_add(1);
-
-                // Advance the frame clock at each estimated vblank, exactly as a real vblank
-                // interrupt would on a physical output. Without this, `last_presentation_time`
-                // stays at the first render's (future) estimate forever, and
-                // `next_presentation_time()` keeps reporting a 2+ early VBlank on every frame.
-                let presentation_time = get_monotonic_time();
-                output_state.frame_clock.presented(presentation_time);
 
                 match mem::replace(&mut output_state.redraw_state, RedrawState::Idle) {
                     RedrawState::WaitingForEstimatedVBlank(_) => (),
